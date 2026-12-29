@@ -1,15 +1,14 @@
 package com.indo
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addDuration
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
-import org.json.JSONArray
 import org.json.JSONObject
-import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class LK21 : MainAPI() {
@@ -55,308 +54,8 @@ class LK21 : MainAPI() {
         return if (year != null && year > 0) "$clean ($year)" else clean
     }
 
-    private fun fixImageUrl(raw: String?, baseUrl: String): String? {
-        val trimmed = raw?.substringBefore(" ")?.trim() ?: return null
-        if (trimmed.isBlank() || trimmed.startsWith("data:")) return null
-        return when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            trimmed.startsWith("//") -> "https:$trimmed"
-            trimmed.startsWith("/") -> "${baseUrl.trimEnd('/')}$trimmed"
-            else -> "${baseUrl.trimEnd('/')}/$trimmed"
-        }
-    }
-
-    private fun parseQuality(raw: String?): SearchQuality? {
-        val cleaned = raw?.trim()?.uppercase()?.replace(Regex("""[^A-Z0-9-]"""), "") ?: return null
-        if (cleaned.isBlank()) return null
-        return when (cleaned) {
-            "HD", "FHD", "1080P", "720P", "WEBDL", "WEB-DL", "HDRIP" -> SearchQuality.HD
-            "SD", "SDR", "480P", "360P" -> SearchQuality.SDR
-            "BLURAY", "BLUERAY", "BDRIP", "BRRIP" -> SearchQuality.BlueRay
-            "WEBRIP" -> SearchQuality.WebRip
-            "CAM" -> SearchQuality.Cam
-            "CAMRIP" -> SearchQuality.CamRip
-            "HDCAM" -> SearchQuality.HdCam
-            "TS", "TELESYNC" -> SearchQuality.Telesync
-            "HDTS" -> SearchQuality.HDTS
-            "TC", "TELECINE" -> SearchQuality.Telecine
-            "HDTC" -> SearchQuality.HDTC
-            "DVD", "DVDRIP" -> SearchQuality.DVD
-            "4K" -> SearchQuality.FourK
-            "UHD" -> SearchQuality.UHD
-            "HQ" -> SearchQuality.HQ
-            "HDR" -> SearchQuality.HDR
-            else -> getQualityFromString(cleaned)
-        }
-    }
-
-    private fun parseDurationToMinutes(raw: String?, allowPlainNumber: Boolean = false): Int? {
-        val text = raw?.trim() ?: return null
-        if (text.isBlank()) return null
-
-        // Format HH:MM atau HH:MM:SS (mis. "02:05" = 2 jam 5 menit = 125 menit)
-        Regex("""^(\d{1,2}):(\d{2})(?::\d{2})?$""").find(text)?.let { m ->
-            val hours = m.groupValues[1].toIntOrNull() ?: 0
-            val mins = m.groupValues[2].toIntOrNull() ?: 0
-            val total = hours * 60 + mins
-            if (total > 0) return total
-        }
-
-        // Format ISO-8601 (mis. "PT1H45M", "PT105M", atau typo LK21 "PT2M38S")
-        if (text.startsWith("PT", ignoreCase = true)) {
-            val h = Regex("""(\d+)H""", RegexOption.IGNORE_CASE).find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            val m = Regex("""(\d+)M""", RegexOption.IGNORE_CASE).find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            val s = Regex("""(\d+)S""", RegexOption.IGNORE_CASE).find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            val total = if (h == 0 && m in 1..5 && s > 0) {
-                m * 60 + s
-            } else {
-                h * 60 + m
-            }
-            if (total > 0) return total
-        }
-
-        // Format teks (mis. "1h 45m", "2 jam 10 menit", "105 min", "95 menit")
-        val hours = Regex("""(\d+)\s*(?:h|hr|hrs|hour|hours|j|jam)\b""", RegexOption.IGNORE_CASE)
-            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        val mins = Regex("""(\d+)\s*(?:m|min|mins|minute|minutes|menit)\b""", RegexOption.IGNORE_CASE)
-            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        if (hours > 0 || mins > 0) {
-            return hours * 60 + mins
-        }
-
-        if (allowPlainNumber) {
-            val plain = Regex("""(\d{1,3})""").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            if (plain != null && plain in 1..600) return plain
-        }
-
-        return null
-    }
-
-    private fun extractMovieDuration(doc: Document, historyJson: JSONObject?): Int? {
-        historyJson?.let { json ->
-            json.optInt("duration").takeIf { it > 0 }?.let { return it }
-            parseDurationToMinutes(json.optString("duration"), allowPlainNumber = true)?.let { return it }
-        }
-
-        doc.selectFirst("div.detail p:matchesOwn((?i)Durasi|Duration|Runtime)")?.let { p ->
-            val value = p.text().substringAfter(":", p.text()).trim()
-            parseDurationToMinutes(value, allowPlainNumber = true)?.let { return it }
-        }
-
-        doc.select(".info-tag span, .meta-info span, .movie-info span").forEach { span ->
-            val txt = span.text().trim()
-            if (txt.isNotBlank() && !txt.matches(Regex("""^\d{4}$"""))) {
-                parseDurationToMinutes(txt, allowPlainNumber = false)?.let { return it }
-            }
-        }
-
-        doc.selectFirst("[itemprop=duration]")?.let { el ->
-            parseDurationToMinutes(el.text(), allowPlainNumber = true)?.let { return it }
-            parseDurationToMinutes(el.attr("content"), allowPlainNumber = false)?.let { return it }
-        }
-
-        doc.select("script[type='application/ld+json']").forEach { script ->
-            try {
-                val raw = script.data().trim()
-                if (raw.startsWith("{")) {
-                    val obj = JSONObject(raw)
-                    parseDurationToMinutes(obj.optString("duration"), allowPlainNumber = false)?.let { return it }
-                    val graph = obj.optJSONArray("@graph")
-                    if (graph != null) {
-                        for (i in 0 until graph.length()) {
-                            val node = graph.optJSONObject(i) ?: continue
-                            parseDurationToMinutes(node.optString("duration"), allowPlainNumber = false)?.let { return it }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        return null
-    }
-
-    private fun extractActors(doc: Document, baseUrl: String): List<ActorData> {
-        val actorMap = LinkedHashMap<String, ActorData>()
-
-        fun addActor(name: String?, image: String? = null, role: String? = null) {
-            val cleanName = name?.trim()?.replace(Regex("""\s+"""), " ") ?: return
-            if (cleanName.length < 2 || cleanName.equals("N/A", ignoreCase = true)) return
-            val key = cleanName.lowercase()
-            val cleanImg = fixImageUrl(image, baseUrl)
-            val cleanRole = role?.trim()?.ifBlank { null }
-            val existing = actorMap[key]
-            if (existing == null) {
-                actorMap[key] = ActorData(
-                    actor = Actor(cleanName, cleanImg),
-                    roleString = cleanRole
-                )
-            } else if (existing.actor.image.isNullOrBlank() && !cleanImg.isNullOrBlank()) {
-                actorMap[key] = ActorData(
-                    actor = Actor(existing.actor.name, cleanImg),
-                    roleString = existing.roleString ?: cleanRole
-                )
-            }
-        }
-
-        // 1. Kartu pemeran dengan foto (jika tersedia di halaman detail)
-        val castCardSelectors = listOf(
-            ".cast-list li",
-            ".cast-list .cast-item",
-            ".cast-grid .cast-item",
-            ".actors-list li",
-            ".actor-list .actor-item",
-            ".actor-card",
-            ".persons .person",
-            "[itemprop=actor]"
-        ).joinToString(", ")
-
-        doc.select(castCardSelectors).forEach { el ->
-            val name = el.selectFirst("[itemprop=name], .name, .actor-name, .cast-name, h4, h5, figcaption, a")?.text()
-                ?.ifBlank { null }
-                ?: el.selectFirst("img")?.attr("alt")?.ifBlank { null }
-                ?: el.ownText().ifBlank { null }
-            val img = el.selectFirst("img")?.let { imgEl ->
-                imgEl.attr("data-src").ifBlank { imgEl.attr("src") }
-            }
-            val role = el.selectFirst(".character, .role, .cast-role, small")?.text()
-            addActor(name, img, role)
-        }
-
-        // 2. Data pemeran dari JSON-LD (sering menyertakan nama & foto)
-        fun parseActorNode(actorAny: Any?) {
-            when (actorAny) {
-                is JSONArray -> {
-                    for (i in 0 until actorAny.length()) {
-                        parseActorNode(actorAny.opt(i))
-                    }
-                }
-                is JSONObject -> {
-                    val name = actorAny.optString("name")
-                    val imgAny = actorAny.opt("image")
-                    val img = when (imgAny) {
-                        is String -> imgAny
-                        is JSONObject -> imgAny.optString("url")
-                        else -> null
-                    }
-                    addActor(name, img)
-                }
-                is String -> addActor(actorAny)
-            }
-        }
-
-        doc.select("script[type='application/ld+json']").forEach { script ->
-            try {
-                val raw = script.data().trim()
-                if (raw.startsWith("{")) {
-                    val obj = JSONObject(raw)
-                    parseActorNode(obj.opt("actor"))
-                    val graph = obj.optJSONArray("@graph")
-                    if (graph != null) {
-                        for (i in 0 until graph.length()) {
-                            val node = graph.optJSONObject(i) ?: continue
-                            parseActorNode(node.opt("actor"))
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        // 3. Tautan pemeran di bagian detail halaman LK21 / Nontondrama
-        val actorLinkSelectors = listOf(
-            "div.detail a[href*='/artist/']",
-            "div.detail a[href*='/actor/']",
-            "div.detail a[href*='/star/']",
-            "div.detail a[href*='/cast/']",
-            ".meta-info a[href*='/artist/']",
-            ".info-detail a[href*='/artist/']",
-            "main a[href*='/artist/']"
-        ).joinToString(", ")
-
-        doc.select(actorLinkSelectors).forEach { a ->
-            val img = a.selectFirst("img")?.let { imgEl ->
-                imgEl.attr("data-src").ifBlank { imgEl.attr("src") }
-            }
-            addActor(a.text(), img)
-        }
-
-        // 4. Fallback teks daftar pemeran di div.detail
-        if (actorMap.isEmpty()) {
-            doc.selectFirst("div.detail p:matchesOwn((?i)Bintang Film|Pemain|Pemeran|Aktor|Cast|Stars)")?.let { p ->
-                val links = p.select("a")
-                if (links.isNotEmpty()) {
-                    links.forEach { addActor(it.text()) }
-                } else {
-                    p.text().substringAfter(":", "").split(",").forEach { addActor(it) }
-                }
-            }
-        }
-
-        return actorMap.values.toList()
-    }
-
-    private fun parseShowStatus(raw: String?): ShowStatus? {
-        val text = raw?.trim()?.lowercase() ?: return null
-        if (text.isBlank()) return null
-        return when {
-            text.contains("complete") ||
-                text.contains("ended") ||
-                text.contains("finish") ||
-                text.contains("tamat") ||
-                text.contains("selesai") -> ShowStatus.Completed
-
-            text.contains("ongoing") ||
-                text.contains("on going") ||
-                text.contains("on-going") ||
-                text.contains("returning") ||
-                text.contains("airing") ||
-                text.contains("lanjut") -> ShowStatus.Ongoing
-
-            else -> null
-        }
-    }
-
-    private fun extractSeriesStatus(doc: Document, historyJson: JSONObject?): ShowStatus? {
-        historyJson?.let { json ->
-            parseShowStatus(json.optString("status"))?.let { return it }
-            if (json.has("is_complete")) {
-                return if (json.optBoolean("is_complete")) ShowStatus.Completed else ShowStatus.Ongoing
-            }
-        }
-
-        doc.selectFirst("div.detail p:matchesOwn((?i)Status)")?.let { p ->
-            parseShowStatus(p.text().substringAfter(":", p.text()))?.let { return it }
-        }
-
-        doc.select(".info-tag span, .meta-info span, span.status, .status").forEach { el ->
-            parseShowStatus(el.text())?.let { return it }
-            if (el.hasClass("complete") || el.hasClass("completed")) return ShowStatus.Completed
-            if (el.hasClass("ongoing")) return ShowStatus.Ongoing
-        }
-
-        doc.selectFirst("span.episode")?.let { el ->
-            return if (el.hasClass("complete") || el.hasClass("completed")) {
-                ShowStatus.Completed
-            } else {
-                ShowStatus.Ongoing
-            }
-        }
-
-        doc.selectFirst("a[href*='/series/ongoing'], a[href*='/series/complete'], a[href*='/status/']")?.let { a ->
-            parseShowStatus(a.text().ifBlank { a.attr("href") })?.let { return it }
-        }
-
-        return null
-    }
-
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page <= 1) {
-            "${request.data}/"
-        } else {
-            "${request.data}/page/$page"
-        }
-
+        val url = if (page <= 1) "${request.data}/" else "${request.data}/page/$page"
         val isMovieReq = request.data.contains("lk21official")
         val reqHeaders = mapOf(
             "User-Agent" to userAgent,
@@ -392,8 +91,7 @@ class LK21 : MainAPI() {
         }
 
         if (!apiRes.isNullOrBlank()) {
-            val json = try { JSONObject(apiRes) } catch (_: Exception) { null }
-            val data = json?.optJSONArray("data")
+            val data = try { JSONObject(apiRes).optJSONArray("data") } catch (_: Exception) { null }
             if (data != null && data.length() > 0) {
                 val results = mutableListOf<SearchResponse>()
                 for (i in 0 until data.length()) {
@@ -401,8 +99,7 @@ class LK21 : MainAPI() {
                     val slug = item.optString("slug").trim().removePrefix("/")
                     if (slug.isBlank()) continue
 
-                    val typeStr = item.optString("type").lowercase()
-                    val isSeries = typeStr == "series"
+                    val isSeries = item.optString("type").equals("series", ignoreCase = true)
                     val href = if (isSeries) "$seriesUrl/$slug" else "$movieUrl/$slug"
 
                     val rawTitle = item.optString("title").ifBlank { slug }
@@ -412,15 +109,18 @@ class LK21 : MainAPI() {
                     val displayTitle = formatTitleWithYear(cleanTitle, year)
 
                     val posterPath = item.optString("poster")
-                    val posterUrl = if (posterPath.isNotBlank()) {
-                        if (posterPath.startsWith("http")) posterPath else "${thumbBase.trimEnd('/')}/$posterPath"
-                    } else null
+                    val posterUrl = fixUrlNull(
+                        if (posterPath.isNotBlank() && !posterPath.startsWith("http")) {
+                            "${thumbBase.trimEnd('/')}/$posterPath"
+                        } else {
+                            posterPath.ifBlank { null }
+                        }
+                    )
                     val rating = item.optDouble("rating").takeIf { !it.isNaN() && it > 0.0 }
 
                     if (isSeries) {
                         val episodeCount = item.optInt("episode").takeIf { it > 0 }
                             ?: item.optInt("episodes").takeIf { it > 0 }
-                            ?: item.optInt("total_episode").takeIf { it > 0 }
                             ?: Regex("""(\d+)""").find(item.optString("episode"))?.groupValues?.getOrNull(1)?.toIntOrNull()
 
                         results.add(newAnimeSearchResponse(displayTitle, href, TvType.TvSeries) {
@@ -430,18 +130,15 @@ class LK21 : MainAPI() {
                             addSub(episodeCount)
                         })
                     } else {
-                        val quality = parseQuality(item.optString("quality"))
                         results.add(newMovieSearchResponse(displayTitle, href, TvType.Movie) {
                             this.posterUrl = posterUrl
                             this.year = year
-                            this.quality = quality
+                            this.quality = getQualityFromString(item.optString("quality").ifBlank { null })
                             rating?.let { this.score = Score.from10(it) }
                         })
                     }
                 }
-                if (results.isNotEmpty()) {
-                    return results
-                }
+                if (results.isNotEmpty()) return results
             }
         }
 
@@ -474,10 +171,7 @@ class LK21 : MainAPI() {
                 "$seriesUrl/$slug"
             }
             rawHref.startsWith("http") -> rawHref
-            else -> {
-                val base = if (isSeries) seriesUrl else movieUrl
-                "$base/${rawHref.removePrefix("/")}"
-            }
+            else -> "${if (isSeries) seriesUrl else movieUrl}/${rawHref.removePrefix("/")}"
         }
 
         val rawTitle = element.selectFirst("h3.poster-title, [itemprop=name], h3")?.text()?.trim()
@@ -493,13 +187,13 @@ class LK21 : MainAPI() {
 
         val displayTitle = formatTitleWithYear(rawTitle, year)
 
-        val baseForImg = if (isSeries) seriesUrl else movieUrl
-        val rawPoster = element.selectFirst("picture source[srcset]")?.attr("srcset")?.ifBlank { null }
-            ?: element.selectFirst("picture source[data-srcset]")?.attr("data-srcset")?.ifBlank { null }
-            ?: element.selectFirst("img[itemprop=image], img")?.let { img ->
-                img.attr("src").ifBlank { img.attr("data-src") }
-            }
-        val poster = fixImageUrl(rawPoster, baseForImg)
+        val poster = fixUrlNull(
+            element.selectFirst("picture source[srcset]")?.attr("srcset")?.substringBefore(" ")?.ifBlank { null }
+                ?: element.selectFirst("picture source[data-srcset]")?.attr("data-srcset")?.substringBefore(" ")?.ifBlank { null }
+                ?: element.selectFirst("img[itemprop=image], img")?.let { img ->
+                    img.attr("src").ifBlank { img.attr("data-src") }.ifBlank { null }
+                }
+        )
 
         val score = element.selectFirst("span[itemprop=ratingValue]")?.text()?.trim()?.toDoubleOrNull()
             ?: element.selectFirst("span.rating")?.text()?.trim()?.toDoubleOrNull()
@@ -516,14 +210,12 @@ class LK21 : MainAPI() {
             }
         } else {
             val qualityText = labelEl?.text()?.trim()?.ifBlank { null }
-                ?: labelEl?.classNames()?.firstOrNull { it.startsWith("label-", ignoreCase = true) }
-                    ?.substringAfter("-")
-            val quality = parseQuality(qualityText)
+                ?: labelEl?.classNames()?.firstOrNull { it.startsWith("label-", ignoreCase = true) }?.substringAfter("-")
 
             newMovieSearchResponse(displayTitle, href, TvType.Movie) {
                 this.posterUrl = poster
                 this.year = year
-                this.quality = quality
+                this.quality = getQualityFromString(qualityText)
                 score?.let { this.score = Score.from10(it) }
             }
         }
@@ -538,10 +230,9 @@ class LK21 : MainAPI() {
         }
 
         val isMovieUrl = resolvedUrl.contains("lk21official")
-        val baseUrl = if (isMovieUrl) movieUrl else seriesUrl
         val reqHeaders = mapOf(
             "User-Agent" to userAgent,
-            "Referer" to "$baseUrl/"
+            "Referer" to if (isMovieUrl) "$movieUrl/" else "$seriesUrl/"
         )
 
         val doc = app.get(resolvedUrl, headers = reqHeaders).document
@@ -556,7 +247,7 @@ class LK21 : MainAPI() {
             ?: doc.selectFirst("h1.entry-title, h1")?.text()?.trim()
             ?: "LK21"
 
-        val cleanedRawTitle = rawTitle
+        val cleanedTitle = rawTitle
             .replace(Regex("^(?:Lk21\\s*|Nonton\\s*(?:Film|Movie|Series|Drama)?\\s*)", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s*Sub Indo.*$", RegexOption.IGNORE_CASE), "")
             .trim()
@@ -566,25 +257,43 @@ class LK21 : MainAPI() {
             ?: doc.selectFirst("div.detail p:matchesOwn((?i)Release|Rilis|Tahun)")?.text()?.let {
                 Regex("""(\d{4})""").find(it)?.groupValues?.getOrNull(1)?.toIntOrNull()
             }
-            ?: Regex("""\((\d{4})\)""").find(cleanedRawTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: Regex("""\((\d{4})\)""").find(cleanedTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
-        val title = formatTitleWithYear(cleanedRawTitle, year)
+        val title = formatTitleWithYear(cleanedTitle, year)
 
-        val rawPoster = historyJson?.optString("poster")?.ifBlank { null }
-            ?: doc.selectFirst("meta[property='og:image']")?.attr("content")
-            ?: doc.selectFirst("figure.poster img, picture img, figure img, .poster img")?.let { img ->
-                img.attr("src").ifBlank { img.attr("data-src") }
-            }
-        val poster = fixImageUrl(rawPoster, baseUrl)
+        val poster = fixUrlNull(
+            historyJson?.optString("poster")?.ifBlank { null }
+                ?: doc.selectFirst("meta[property='og:image']")?.attr("content")?.ifBlank { null }
+                ?: doc.selectFirst("figure.poster img, picture img, figure img, .poster img")?.let { img ->
+                    img.attr("src").ifBlank { img.attr("data-src") }.ifBlank { null }
+                }
+        )
 
         val plot = doc.selectFirst("div.synopsis, [itemprop=description]")?.text()?.trim()
             ?: doc.selectFirst("meta[property='og:description']")?.attr("content")
 
-        val tags = doc.select("main a[href*='/genre/'], .meta-info a[href*='/genre/']").map { it.text().trim() }.distinct()
+        val tags = doc.select("main a[href*='/genre/'], .meta-info a[href*='/genre/']")
+            .map { it.text().trim() }
+            .distinct()
+
         val score = historyJson?.optDouble("rating")?.takeIf { !it.isNaN() && it > 0.0 }
             ?: doc.selectFirst("[itemprop=ratingValue]")?.text()?.toDoubleOrNull()
 
-        val actors = extractActors(doc, baseUrl)
+        // Pemeran (foto + nama + peran) menggunakan Actor & ActorData bawaan CloudStream
+        val actorsList = doc.select(
+            ".cast-list li, .cast-item, .actor-card, [itemprop=actor], " +
+                "div.detail a[href*='/artist/'], div.detail a[href*='/actor/'], main a[href*='/artist/']"
+        ).mapNotNull { el ->
+            val actorName = el.selectFirst("[itemprop=name], .name, .actor-name, figcaption, a")?.text()?.trim()
+                ?.ifBlank { null }
+                ?: el.text().trim().ifBlank { null }
+                ?: return@mapNotNull null
+            val actorImg = fixUrlNull(
+                el.selectFirst("img")?.let { img -> img.attr("data-src").ifBlank { img.attr("src") }.ifBlank { null } }
+            )
+            val actorRole = el.selectFirst(".character, .role, small")?.text()?.trim()?.ifBlank { null }
+            ActorData(Actor(actorName, actorImg), roleString = actorRole)
+        }.distinctBy { it.actor.name.lowercase() }
 
         val seasonDataStr = doc.selectFirst("script#season-data")?.data()
         val episodes = mutableListOf<Episode>()
@@ -614,25 +323,49 @@ class LK21 : MainAPI() {
         }
 
         return if (episodes.isNotEmpty()) {
-            val seriesStatus = extractSeriesStatus(doc, historyJson)
+            val statusText = listOfNotNull(
+                historyJson?.optString("status")?.ifBlank { null },
+                doc.selectFirst("div.detail p:matchesOwn((?i)Status)")?.text(),
+                doc.selectFirst("span.status, .status, span.episode")?.let { "${it.className()} ${it.text()}" },
+                doc.selectFirst("a[href*='/series/ongoing'], a[href*='/series/complete']")?.attr("href")
+            ).joinToString(" ").lowercase()
+
+            val seriesStatus = when {
+                statusText.contains("complete") || statusText.contains("tamat") || statusText.contains("ended") -> ShowStatus.Completed
+                statusText.contains("ongoing") || statusText.contains("lanjut") -> ShowStatus.Ongoing
+                else -> null
+            }
+
             newTvSeriesLoadResponse(title, resolvedUrl, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
                 this.tags = tags
                 this.showStatus = seriesStatus
-                if (actors.isNotEmpty()) this.actors = actors
+                if (actorsList.isNotEmpty()) this.actors = actorsList
                 score?.let { this.score = Score.from10(it) }
             }
         } else {
-            val movieDuration = extractMovieDuration(doc, historyJson)
+            val rawDuration = historyJson?.optString("duration")?.ifBlank { null }
+                ?: doc.selectFirst("div.detail p:matchesOwn((?i)Durasi|Duration|Runtime)")?.text()?.substringAfter(":")?.trim()
+                ?: doc.selectFirst("[itemprop=duration]")?.text()?.trim()?.ifBlank { null }
+                ?: doc.select(".info-tag span, .meta-info span").firstOrNull {
+                    it.text().contains(Regex("""\d+:\d+|\d+\s*(?:min|menit|jam|h|m)\b""", RegexOption.IGNORE_CASE))
+                }?.text()?.trim()
+
+            // Normalisasi ringan HH:MM / bahasa Indonesia lalu serahkan ke addDuration() bawaan CloudStream
+            val durationStr = rawDuration
+                ?.replace(Regex("""^(\d{1,2}):(\d{2})(?::\d{2})?$"""), "$1h $2m")
+                ?.replace(Regex("""\bjam\b""", RegexOption.IGNORE_CASE), "h")
+                ?.replace(Regex("""\bmenit\b""", RegexOption.IGNORE_CASE), "m")
+
             newMovieLoadResponse(title, resolvedUrl, TvType.Movie, resolvedUrl) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
                 this.tags = tags
-                this.duration = movieDuration
-                if (actors.isNotEmpty()) this.actors = actors
+                addDuration(durationStr)
+                if (actorsList.isNotEmpty()) this.actors = actorsList
                 score?.let { this.score = Score.from10(it) }
             }
         }
