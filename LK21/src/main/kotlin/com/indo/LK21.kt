@@ -325,14 +325,13 @@ class LK21 : MainAPI() {
         return if (episodes.isNotEmpty()) {
             val statusText = listOfNotNull(
                 historyJson?.optString("status")?.ifBlank { null },
-                doc.selectFirst("div.detail p:matchesOwn((?i)Status)")?.text(),
-                doc.selectFirst("span.status, .status, span.episode")?.let { "${it.className()} ${it.text()}" },
-                doc.selectFirst("a[href*='/series/ongoing'], a[href*='/series/complete']")?.attr("href")
+                doc.select(".movie-info .info-tag span").joinToString(" ") { it.text().trim() }.ifBlank { null },
+                doc.selectFirst(".movie-info div.detail p:matchesOwn((?i)Status), div.detail p:matchesOwn((?i)Status)")?.text()
             ).joinToString(" ").lowercase()
 
             val seriesStatus = when {
-                statusText.contains("complete") || statusText.contains("tamat") || statusText.contains("ended") -> ShowStatus.Completed
                 statusText.contains("ongoing") || statusText.contains("lanjut") -> ShowStatus.Ongoing
+                statusText.contains("complete") || statusText.contains("tamat") || statusText.contains("ended") -> ShowStatus.Completed
                 else -> null
             }
 
