@@ -46,7 +46,7 @@ class LK21 : MainAPI() {
         "$movieUrl/country/south-korea" to "Korea Terbaru",
         "$movieUrl/country/thailand" to "Thailand Terbaru",
         "$movieUrl/country/india" to "India Terbaru",
-        //"$movieUrl/release" to "Daftar Lengkap Film Terbaru"
+        "$movieUrl/release" to "Daftar Lengkap Film Terbaru"
     )
 
     private fun formatTitleWithYear(title: String, year: Int?): String {
