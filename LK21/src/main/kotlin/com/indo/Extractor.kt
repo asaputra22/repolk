@@ -711,7 +711,7 @@ open class AbyassExtractor : ExtractorApi() {
                 val codec = src.codec?.trim()?.uppercase().orEmpty()
                 if (!codec.contains("AV1")) return@forEach
 
-                val sizeBytes = Regex("/sora/(\d+)/").find(srcUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                val sizeBytes = Regex("""/sora/(\d+)/""").find(srcUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 val quality = when {
                     sizeBytes != null && sizeBytes >= 2_500_000_000L -> Qualities.P2160.value
                     sizeBytes != null && sizeBytes >= 1_800_000_000L -> Qualities.P1440.value
