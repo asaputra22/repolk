@@ -574,7 +574,9 @@ open class AbyssExtractor : ExtractorApi() {
             cipher.init(Cipher.DECRYPT_MODE, secretKey, ivSpec)
 
             val decryptedBytes = cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1))
-            val mediaJson = jsonMapper.readValue(String(decryptedBytes, Charsets.UTF_8), HydraxMedia::class.java)
+            val decryptedStr = runCatching { String(decryptedBytes, Charsets.UTF_8) }
+                .getOrElse { String(decryptedBytes, Charsets.ISO_8859_1) }
+            val mediaJson = jsonMapper.readValue(decryptedStr, HydraxMedia::class.java)
 
             val mp4Sources = mediaJson.mp4?.sources
 
@@ -604,10 +606,12 @@ open class AbyssExtractor : ExtractorApi() {
                             "virtualTotal=${src.size ?: "UNKNOWN"} sourceId=$sourceId"
                     )
 
+                    val codecSuffix = src.codec?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    val linkLabel = if (label.isNotBlank() && label != "Unknown") "$name $label$codecSuffix" else "$name$codecSuffix"
                     callback(
                         newExtractorLink(
                             source = name,
-                            name = name,
+                            name = linkLabel,
                             url = localProxyUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -635,6 +639,7 @@ open class AbyssExtractor : ExtractorApi() {
         label.contains("1080") -> Qualities.P1080.value
         label.contains("720")  -> Qualities.P720.value
         label.contains("480")  -> Qualities.P480.value
+        label.contains("360")  -> Qualities.P360.value
         else -> Qualities.Unknown.value
     }
 }
