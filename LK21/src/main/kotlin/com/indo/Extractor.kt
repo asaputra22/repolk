@@ -692,46 +692,44 @@ open class AbyassExtractor : ExtractorApi() {
                 ?: return
 
             val payload = JSONObject().put("text", enc).toString()
-            val decHeaders = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
-                "Content-Type" to "application/json",
-                "Origin" to "https://playhydrax.com",
-                "Referer" to "https://playhydrax.com/"
-            )
-            val decRes = try {
-                app.post(
-                    "https://enc-dec.app/api/dec-abyss",
-                    headers = decHeaders,
-                    json = com.lagradost.nicehttp.JsonAsString(payload),
-                    timeout = 45L
-                ).text
-            } catch (_: Exception) {
-                app.post(
-                    "https://enc-dec.app/api/dec-abyss",
-                    headers = decHeaders,
-                    json = com.lagradost.nicehttp.JsonAsString(payload),
-                    timeout = 45L
-                ).text
-            }
+            val decRes = app.post(
+                "https://enc-dec.app/api/dec-abyss",
+                headers = mapOf(
+                    "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
+                    "Content-Type" to "application/json",
+                    "Origin" to "https://playhydrax.com",
+                    "Referer" to "https://playhydrax.com/"
+                ),
+                json = com.lagradost.nicehttp.JsonAsString(payload)
+            ).text
 
             val parsed = runCatching { jsonMapper.readValue(decRes, AbyassResponse::class.java) }.getOrNull()
             val sources = parsed?.result?.sources.orEmpty()
 
             sources.forEach { src ->
                 val srcUrl = src.url?.takeIf { it.isNotBlank() } ?: return@forEach
-                val codec = src.codec?.trim()?.uppercase().orEmpty()
-                if (!codec.contains("AV1")) return@forEach
-
+                val codec = src.codec?.uppercase().orEmpty()
+                // H264 dari Abyss memiliki ukuran byte lebih besar untuk resolusi aktual yang sama,
+                // jadi sesuaikan ambang ukuran byte agar label kualitasnya tidak over-labeled.
                 val sizeBytes = Regex("""/sora/(\d+)/""").find(srcUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
-                val quality = when {
-                    sizeBytes != null && sizeBytes >= 2_500_000_000L -> Qualities.P2160.value
-                    sizeBytes != null && sizeBytes >= 1_800_000_000L -> Qualities.P1440.value
-                    sizeBytes != null && sizeBytes >= 1_200_000_000L -> Qualities.P1080.value
-                    sizeBytes != null && sizeBytes >= 800_000_000L -> Qualities.P720.value
-                    sizeBytes != null && sizeBytes >= 450_000_000L -> Qualities.P480.value
-                    else -> Qualities.Unknown.value
+                val quality = if (codec.contains("H264")) {
+                    when {
+                        sizeBytes != null && sizeBytes >= 2_500_000_000L -> Qualities.P1080.value
+                        sizeBytes != null && sizeBytes >= 1_200_000_000L -> Qualities.P720.value
+                        sizeBytes != null && sizeBytes >= 450_000_000L -> Qualities.P360.value
+                        else -> Qualities.Unknown.value
+                    }
+                } else {
+                    when {
+                        sizeBytes != null && sizeBytes >= 2_500_000_000L -> Qualities.P2160.value
+                        sizeBytes != null && sizeBytes >= 1_800_000_000L -> Qualities.P1440.value
+                        sizeBytes != null && sizeBytes >= 1_200_000_000L -> Qualities.P1080.value
+                        sizeBytes != null && sizeBytes >= 800_000_000L -> Qualities.P720.value
+                        sizeBytes != null && sizeBytes >= 450_000_000L -> Qualities.P480.value
+                        else -> Qualities.Unknown.value
+                    }
                 }
-                val label = "Abyass [AV1]"
+                val label = if (codec.isNotBlank()) "Abyass [$codec]" else "Abyass"
                 callback(
                     newExtractorLink(
                         source = name,
