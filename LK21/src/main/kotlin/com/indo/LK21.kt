@@ -3,6 +3,7 @@ package com.indo
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addDuration
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.withTimeoutOrNull
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
@@ -800,19 +801,32 @@ class LK21 : MainAPI() {
                         Regex("^/[A-Za-z0-9_-]{6,20}/?$").matches(URI(resolvedUrl).path)
                     }.getOrDefault(false) -> {
                     routedPlayers++
-                    try {
-                        AbyassExtractor().getUrl(
-                            resolvedUrl, currentUrl, subtitleCallback, tracedCallback
-                        )
-                    } catch (e: Exception) {
-                        android.util.Log.e(DEBUG_TAG, "extractor=Abyass primary failed resolvedIframe=$resolvedUrl", e)
+                    var abyssHasHighQuality = false
+                    val abyssCallback: (ExtractorLink) -> Unit = { link ->
+                        if (link.quality >= Qualities.P720.value) {
+                            abyssHasHighQuality = true
+                        }
+                        tracedCallback(link)
                     }
                     try {
-                        AbyssExtractor().getUrl(
-                            resolvedUrl, currentUrl, subtitleCallback, tracedCallback
-                        )
+                        withTimeoutOrNull(45_000L) {
+                            AbyssExtractor().getUrl(
+                                resolvedUrl, currentUrl, subtitleCallback, abyssCallback
+                            )
+                        }
                     } catch (e: Exception) {
                         android.util.Log.e(DEBUG_TAG, "extractor=Abyss modern failed resolvedIframe=$resolvedUrl", e)
+                    }
+                    if (!abyssHasHighQuality) {
+                        try {
+                            withTimeoutOrNull(60_000L) {
+                                AbyassExtractor().getUrl(
+                                    resolvedUrl, currentUrl, subtitleCallback, tracedCallback
+                                )
+                            }
+                        } catch (e: Exception) {
+                            android.util.Log.e(DEBUG_TAG, "extractor=Abyass guard failed resolvedIframe=$resolvedUrl", e)
+                        }
                     }
                 }
 
