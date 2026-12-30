@@ -7,9 +7,13 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.fasterxml.jackson.annotation.JsonProperty
+import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.nicehttp.JsonAsString
 import org.json.JSONObject
+import okhttp3.Interceptor
 import org.jsoup.nodes.Element
+import java.net.URI
 
 class LK21 : MainAPI() {
     override var mainUrl = "https://tv1.nontondrama.vip"
@@ -370,186 +374,295 @@ class LK21 : MainAPI() {
         }
     }
 
-    private fun sanitizeAbyssPayload(enc: String): String? {
+
+    private fun decryptRC4(key: String, encryptedBase64: String): String {
         return try {
-            val rawBytes = android.util.Base64.decode(enc, android.util.Base64.DEFAULT)
-            val rawJsonStr = String(rawBytes, Charsets.ISO_8859_1)
-            val json = JSONObject(rawJsonStr)
-            val userId = json.optString("user_id")
-            val slug = json.optString("slug")
-            val md5Id = json.optString("md5_id")
-            val mediaStr = json.optString("media")
-            if (userId.isBlank() || slug.isBlank() || md5Id.isBlank() || mediaStr.isBlank()) return null
-
-            val keyStr = "$userId:$slug:$md5Id"
-            val md5 = java.security.MessageDigest.getInstance("MD5").digest(keyStr.toByteArray(Charsets.UTF_8))
-            val md5Hex = md5.joinToString("") { "%02x".format(it) }
-            val keyBytes = md5Hex.toByteArray(Charsets.UTF_8)
-            val ivBytes = keyBytes.copyOfRange(0, 16)
-
-            val mediaBytes = ByteArray(mediaStr.length) { mediaStr[it].code.toByte() }
-            val cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
-            val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
-            val ivSpec = javax.crypto.spec.IvParameterSpec(ivBytes)
-            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec, ivSpec)
-            val decryptedBytes = cipher.doFinal(mediaBytes)
-            val decryptedJsonStr = String(decryptedBytes, Charsets.UTF_8)
-
-            val mediaObj = JSONObject(decryptedJsonStr)
-            val mp4 = mediaObj.optJSONObject("mp4") ?: return null
-            val sources = mp4.optJSONArray("sources") ?: return null
-            val newSources = org.json.JSONArray()
-            for (i in 0 until sources.length()) {
-                val src = sources.optJSONObject(i) ?: continue
-                if (src.has("sub") && src.optString("sub").isNotBlank()) {
-                    newSources.put(src)
-                }
+            val cipher = android.util.Base64.decode(encryptedBase64, android.util.Base64.DEFAULT)
+            val s = IntArray(256) { it }
+            var j = 0
+            for (i in 0..255) {
+                j = (j + s[i] + key[i % key.length].code) % 256
+                val temp = s[i]; s[i] = s[j]; s[j] = temp
             }
-            mp4.put("sources", newSources)
-
-            val newMediaStr = mediaObj.toString()
-            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keySpec, ivSpec)
-            val reEncryptedBytes = cipher.doFinal(newMediaStr.toByteArray(Charsets.UTF_8))
-            val reEncryptedBin = StringBuilder(reEncryptedBytes.size)
-            for (b in reEncryptedBytes) {
-                reEncryptedBin.append((b.toInt() and 0xFF).toChar())
+            var i = 0; j = 0
+            val result = ByteArray(cipher.size)
+            for (k in cipher.indices) {
+                i = (i + 1) % 256
+                j = (j + s[i]) % 256
+                val temp = s[i]; s[i] = s[j]; s[j] = temp
+                val kStream = s[(s[i] + s[j]) % 256]
+                result[k] = ((cipher[k].toInt() and 0xFF) xor kStream).toByte()
             }
-            json.put("media", reEncryptedBin.toString())
-            val finalJsonBytes = json.toString().toByteArray(Charsets.ISO_8859_1)
-            android.util.Base64.encodeToString(finalJsonBytes, android.util.Base64.NO_WRAP)
-        } catch (_: Exception) {
+            String(result, Charsets.UTF_8)
+        } catch (e: Exception) { "" }
+    }
+
+    private fun originOf(url: String): String? = try {
+        val uri = URI(url)
+        if (uri.scheme.isNullOrBlank() || uri.host.isNullOrBlank()) null
+        else "${uri.scheme}://${uri.host}${if (uri.port > 0) ":${uri.port}" else ""}"
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun resolveAgainst(baseUrl: String, value: String): String? = try {
+        value.takeIf { it.isNotBlank() }?.let { URI(baseUrl).resolve(it).toString() }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun hostMatches(url: String, domain: String): Boolean = try {
+        val host = URI(url).host?.lowercase() ?: return false
+        host == domain || host.endsWith(".$domain")
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * videonode.de/iframe3/... adalah wrapper.
+     *
+     * P2P current contract (P1B-P1E, 2026-09-16):
+     *   POST /api.php
+     *   host=p2p&id=<wrapper-id>
+     *   -> {"embedUrl":"https://playcdn.de/<opaque>?..."}
+     *
+     * Server lain belum diinvestigasi pada tahap ini, jadi untuk Turbo/Cast/
+     * Hydrax jalur static iframe lama dipertahankan byte-for-byte secara konsep.
+    private suspend fun resolveVideonode(url: String, pageReferer: String): String? {
+        if (!hostMatches(url, "videonode.de")) return url
+
+        return try {
+            val wrapperUri = URI(url)
+            val pathParts = wrapperUri.path
+                ?.trim('/')
+                ?.split('/')
+                .orEmpty()
+
+            val isCurrentP2p =
+                pathParts.size >= 3 &&
+                    pathParts[0].equals("iframe3", ignoreCase = true) &&
+                    pathParts[1].equals("p2p", ignoreCase = true)
+
+            val isCurrentTurboVip =
+                pathParts.size >= 3 &&
+                    pathParts[0].equals("iframe3", ignoreCase = true) &&
+                    pathParts[1].equals("turbovip", ignoreCase = true)
+
+            val isCurrentCast =
+                pathParts.size >= 3 &&
+                    pathParts[0].equals("iframe3", ignoreCase = true) &&
+                    pathParts[1].equals("cast", ignoreCase = true)
+
+            val isCurrentHydrax =
+                pathParts.size >= 3 &&
+                    pathParts[0].equals("iframe3", ignoreCase = true) &&
+                    pathParts[1].equals("hydrax", ignoreCase = true)
+
+            if (isCurrentP2p) {
+                val wrapperId = pathParts[2].takeIf { it.isNotBlank() }
+                    ?: return null
+                val wrapperOrigin = originOf(url) ?: "https://videonode.de"
+
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=P2P current wrapperHost=${wrapperUri.host} idLength=${wrapperId.length}"
+                )
+
+                val apiResponse = app.post(
+                    url = "$wrapperOrigin/api.php",
+                    headers = mapOf(
+                        "User-Agent" to PLAYBACK_UA,
+                        "Accept" to "*/*",
+                        "Content-Type" to "application/x-www-form-urlencoded",
+                        "Origin" to wrapperOrigin,
+                        "Referer" to url
+                    ),
+                    data = mapOf(
+                        "host" to "p2p",
+                        "id" to wrapperId
+                    )
+                )
+
+                val embedUrl = tryParseJson<VideonodeApiResponse>(apiResponse.text)
+                    ?.embedUrl
+                    ?.takeIf { it.isNotBlank() }
+
+                val resolved = embedUrl?.let { resolveAgainst(url, it) }
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=P2P current apiStatus=${apiResponse.code} " +
+                        "embedHost=${resolved?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()} " +
+                        "embedPath=${resolved?.let { runCatching { URI(it).path }.getOrNull() }.orEmpty()}"
+                )
+                resolved
+            } else if (isCurrentTurboVip) {
+                val wrapperId = pathParts[2].takeIf { it.isNotBlank() }
+                    ?: return null
+                val wrapperOrigin = originOf(url) ?: "https://videonode.de"
+
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=TurboVIP current wrapperHost=${wrapperUri.host} idLength=${wrapperId.length}"
+                )
+
+                val apiResponse = app.post(
+                    url = "$wrapperOrigin/api.php",
+                    headers = mapOf(
+                        "User-Agent" to PLAYBACK_UA,
+                        "Accept" to "*/*",
+                        "Content-Type" to "application/x-www-form-urlencoded",
+                        "Origin" to wrapperOrigin,
+                        "Referer" to url
+                    ),
+                    data = mapOf(
+                        "host" to "turbovip",
+                        "id" to wrapperId
+                    )
+                )
+
+                val embedUrl = tryParseJson<VideonodeApiResponse>(apiResponse.text)
+                    ?.embedUrl
+                    ?.takeIf { it.isNotBlank() }
+
+                val resolved = embedUrl?.let { resolveAgainst(url, it) }
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=TurboVIP current apiStatus=${apiResponse.code} " +
+                        "embedHost=${resolved?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()} " +
+                        "embedPath=${resolved?.let { runCatching { URI(it).path }.getOrNull() }.orEmpty()}"
+                )
+                resolved
+            } else if (isCurrentCast) {
+                val wrapperId = pathParts[2].takeIf { it.isNotBlank() }
+                    ?: return null
+                val wrapperOrigin = originOf(url) ?: "https://videonode.de"
+
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=CAST current wrapperHost=${wrapperUri.host} idLength=${wrapperId.length}"
+                )
+
+                val apiResponse = app.post(
+                    url = "$wrapperOrigin/api.php",
+                    headers = mapOf(
+                        "User-Agent" to PLAYBACK_UA,
+                        "Accept" to "*/*",
+                        "Content-Type" to "application/x-www-form-urlencoded",
+                        "Origin" to wrapperOrigin,
+                        "Referer" to url
+                    ),
+                    data = mapOf(
+                        "host" to "cast",
+                        "id" to wrapperId
+                    )
+                )
+
+                val embedUrl = tryParseJson<VideonodeApiResponse>(apiResponse.text)
+                    ?.embedUrl
+                    ?.takeIf { it.isNotBlank() }
+
+                val resolved = embedUrl?.let { resolveAgainst(url, it) }
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=CAST current apiStatus=${apiResponse.code} " +
+                        "embedHost=${resolved?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()} " +
+                        "embedPath=${resolved?.let { runCatching { URI(it).path }.getOrNull() }.orEmpty()}"
+                )
+                resolved
+            } else if (isCurrentHydrax) {
+                val wrapperId = pathParts[2].takeIf { it.isNotBlank() }
+                    ?: return null
+                val wrapperOrigin = originOf(url) ?: "https://videonode.de"
+
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=Hydrax current wrapperHost=${wrapperUri.host} idLength=${wrapperId.length}"
+                )
+
+                val apiResponse = app.post(
+                    url = "$wrapperOrigin/api.php",
+                    headers = mapOf(
+                        "User-Agent" to PLAYBACK_UA,
+                        "Accept" to "*/*",
+                        "Content-Type" to "application/x-www-form-urlencoded",
+                        "Origin" to wrapperOrigin,
+                        "Referer" to url
+                    ),
+                    data = mapOf(
+                        "host" to "hydrax",
+                        "id" to wrapperId
+                    )
+                )
+
+                val embedUrl = tryParseJson<VideonodeApiResponse>(apiResponse.text)
+                    ?.embedUrl
+                    ?.takeIf { it.isNotBlank() }
+
+                val resolved = embedUrl?.let { resolveAgainst(url, it) }
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver=Hydrax current apiStatus=${apiResponse.code} " +
+                        "embedHost=${resolved?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()} " +
+                        "embedPath=${resolved?.let { runCatching { URI(it).path }.getOrNull() }.orEmpty()}"
+                )
+                resolved
+            } else {
+                // Frozen legacy behavior for other videonode wrappers.
+                Log.d(DEBUG_TAG, "resolver request wrapper=$url referer=$pageReferer")
+                val response = app.get(
+                    url,
+                    headers = mapOf(
+                        "User-Agent" to PLAYBACK_UA,
+                        "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
+                        "Referer" to pageReferer
+                    ) + originOf(pageReferer)?.let { mapOf("Origin" to it) }.orEmpty()
+                )
+                val rawIframe = response.document.selectFirst("iframe[src]")?.attr("src")
+                val resolved = rawIframe?.let { resolveAgainst(url, it) }
+                Log.d(
+                    DEBUG_TAG,
+                    "resolver status=${response.code} wrapper=$url " +
+                        "rawIframe=${rawIframe.orEmpty()} resolvedIframe=${resolved.orEmpty()}"
+                )
+                resolved
+            }
+        } catch (e: Exception) {
+            Log.e(DEBUG_TAG, "resolver failed wrapper=$url stage=videonode", e)
             null
         }
     }
+    private data class VideonodeApiResponse(
+        @JsonProperty("embedUrl") val embedUrl: String? = null
+    )
 
-    private suspend fun extractAbyssSubtitles(enc: String, subtitleCallback: (SubtitleFile) -> Unit) {
-        try {
-            val rawBytes = android.util.Base64.decode(enc, android.util.Base64.DEFAULT)
-            val rawJsonStr = String(rawBytes, Charsets.ISO_8859_1)
-            val json = JSONObject(rawJsonStr)
-            val md5Id = json.optString("md5_id")
-            if (md5Id.isBlank()) return
+    private val lk21DebugTag = "LK21_DEBUG"
 
-            val subs = json.optJSONObject("config")?.optJSONArray("subtitles") ?: return
-            for (i in 0 until subs.length()) {
-                val subObj = subs.optJSONObject(i) ?: continue
-                val subSlug = subObj.optString("slug")
-                if (subSlug.isBlank()) continue
-                val subType = subObj.optString("type", "srt").ifBlank { "srt" }
-                val rawLang = subObj.optString("lang", "id").ifBlank { "id" }
-                val langLabel = when (rawLang.lowercase()) {
-                    "id", "ind", "indonesian", "indonesia" -> "Indonesian"
-                    "en", "eng", "english" -> "English"
-                    "ms", "may", "malay" -> "Malay"
-                    else -> rawLang
-                }
-                val subUrl = "https://cdn.iamcdn.net/subtitle/$md5Id/$subSlug.$subType"
-                subtitleCallback(newSubtitleFile(langLabel, subUrl))
+    private fun extractPlayerUrlsFromDocument(doc: org.jsoup.nodes.Document): List<String> {
+        val urls = mutableListOf<String>()
+
+        doc.select("#player-list li a, .player-list a, a[data-url], [data-player-url]").forEach { el ->
+            val raw = el.attr("data-url")
+                .ifBlank { el.attr("data-player-url") }
+                .ifBlank { el.attr("href") }
+                .trim()
+            if (raw.isNotBlank() && !raw.startsWith("#") && !raw.startsWith("javascript:", ignoreCase = true)) {
+                urls.add(fixUrl(raw))
             }
-        } catch (_: Exception) {
         }
-    }
 
-    private suspend fun extractHydrax(
-        embedUrl: String,
-        playerUrl: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        try {
-            val areq = app.get(
-                embedUrl,
-                headers = mapOf(
-                    "User-Agent" to userAgent,
-                    "Referer" to playerUrl
-                )
-            ).text
-
-            val enc = Regex("""(?:const|let|var)\s+datas\s*=\s*["']([^"']*)["']""").find(areq)?.groupValues?.getOrNull(1)
-                ?: Regex("""datas["']?\s*[:=]\s*["']([A-Za-z0-9+/=._-]{20,})["']""").find(areq)?.groupValues?.getOrNull(1)
-                ?: return false
-
-            extractAbyssSubtitles(enc, subtitleCallback)
-
-            val jsonPayload = JSONObject().put("text", enc).toString()
-            var decRes = app.post(
-                "https://enc-dec.app/api/dec-abyss",
-                headers = mapOf(
-                    "User-Agent" to userAgent,
-                    "Content-Type" to "application/json",
-                    "Origin" to "https://playhydrax.com",
-                    "Referer" to "https://playhydrax.com/"
-                ),
-                json = JsonAsString(jsonPayload),
-                timeout = 25
-            ).text
-
-            var decJson = JSONObject(decRes)
-            var result = decJson.optJSONObject("result")
-            if (result == null || decJson.optInt("status") != 200) {
-                val sanitizedEnc = sanitizeAbyssPayload(enc)
-                if (sanitizedEnc != null) {
-                    val sanitizedPayload = JSONObject().put("text", sanitizedEnc).toString()
-                    decRes = app.post(
-                        "https://enc-dec.app/api/dec-abyss",
-                        headers = mapOf(
-                            "User-Agent" to userAgent,
-                            "Content-Type" to "application/json",
-                            "Origin" to "https://playhydrax.com",
-                            "Referer" to "https://playhydrax.com/"
-                        ),
-                        json = JsonAsString(sanitizedPayload),
-                        timeout = 25
-                    ).text
-                    decJson = JSONObject(decRes)
-                    result = decJson.optJSONObject("result")
-                }
+        doc.select("iframe[src]").forEach { iframe ->
+            val src = iframe.attr("src").trim()
+            if (src.isNotBlank()) {
+                urls.add(fixUrl(src))
             }
-
-            if (result == null) return false
-            val sources = result.optJSONArray("sources") ?: return false
-
-            val parsedSources = mutableListOf<Pair<ExtractorLink, Int>>()
-            for (i in 0 until sources.length()) {
-                val srcObj = sources.optJSONObject(i) ?: continue
-                if (!srcObj.optBoolean("status", true)) continue
-                val srcUrl = srcObj.optString("url")
-                if (srcUrl.isBlank() || !srcUrl.startsWith("http")) continue
-                val type = srcObj.optString("type")
-                val q = when {
-                    type.contains("1080") -> Qualities.P1080.value
-                    type.contains("720") -> Qualities.P720.value
-                    type.contains("480") -> Qualities.P480.value
-                    type.contains("360") -> Qualities.P360.value
-                    else -> Qualities.Unknown.value
-                }
-                val link = newExtractorLink(
-                    "Hydrax",
-                    "Hydrax $type",
-                    srcUrl,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.quality = q
-                    this.referer = "https://abyssplayer.com/"
-                    this.headers = mapOf(
-                        "Referer" to "https://abyssplayer.com/",
-                        "Origin" to "https://abyssplayer.com",
-                        "User-Agent" to userAgent
-                    )
-                }
-                parsedSources.add(Pair(link, q))
-            }
-
-            var found = false
-            parsedSources.sortedByDescending { it.second }.forEach { (link, _) ->
-                callback(link)
-                found = true
-            }
-            return found
-        } catch (e: Exception) {
-            android.util.Log.w("LK21", "extractHydrax failed for $embedUrl: ${e.message}")
-            return false
         }
+
+        val html = doc.html()
+        Regex("""https?://[^"\'\s<>]*(?:videonode\.de/iframe3|turbovidhls\.com|emturbovid\.com|playcdn\.de|hownetwork\.xyz|abyssplayer\.com|gn1r5n\.org/e)[^"\'\s<>]*""")
+            .findAll(html)
+            .forEach { match -> urls.add(match.value) }
+
+        return urls.distinct()
     }
 
     override suspend fun loadLinks(
@@ -558,141 +671,215 @@ class LK21 : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val isMovieData = data.contains("lk21official")
+        val currentUrl = if (data.contains("nontondrama?page=", ignoreCase = true)) {
+            val slug = data.substringAfter("page=").substringBefore("&").trim().removePrefix("/")
+            "$seriesUrl/$slug"
+        } else {
+            data
+        }
+
+        HydraxProxy.start()
+
+        val isMovieData = currentUrl.contains("lk21official")
         val reqHeaders = mapOf(
             "User-Agent" to userAgent,
             "Referer" to if (isMovieData) "$movieUrl/" else "$seriesUrl/"
         )
 
-        val doc = app.get(data, headers = reqHeaders).document
+        val doc = app.get(currentUrl, headers = reqHeaders).document
+        val allSources = extractPlayerUrlsFromDocument(doc)
 
-        val playerElements = doc.select("#player-list li a")
-        val playerList = if (playerElements.isNotEmpty()) {
-            playerElements.mapNotNull { a ->
-                val playerUrl = a.attr("data-url").ifBlank { a.attr("href") }
-                if (playerUrl.isNotBlank()) {
-                    val name = a.attr("data-server").ifBlank { a.text().trim() }.ifBlank { "Server" }
-                    Pair(name, playerUrl)
-                } else null
+        if (allSources.isEmpty()) {
+            android.util.Log.w(lk21DebugTag, "loadLinks stop=no_decoded_sources page=$currentUrl")
+            return false
+        }
+
+        var emittedMedia = false
+        var routedPlayers = 0
+        val tracedCallback: (ExtractorLink) -> Unit = { link ->
+            emittedMedia = true
+            android.util.Log.d(
+                lk21DebugTag,
+                "callback media source=${link.source} name=${link.name} type=${link.type} " +
+                    "url=${link.url} referer=${link.referer} headers=${link.headers.keys}"
+            )
+            callback(link)
+        }
+
+        allSources.forEach { rawPlayer ->
+            val resolvedUrl = resolveVideonode(rawPlayer, currentUrl)
+            if (resolvedUrl.isNullOrBlank()) {
+                android.util.Log.w(lk21DebugTag, "routing failed rawPlayer=$rawPlayer reason=resolver_empty")
+                return@forEach
             }
-        } else {
-            val iframeSrc = doc.selectFirst("iframe#main-player")?.attr("src")
-                ?: doc.selectFirst("iframe[src*='videonode']")?.attr("src")
-            if (!iframeSrc.isNullOrBlank()) {
-                listOf(Pair("Main", iframeSrc))
-            } else emptyList()
-        }
 
-        // Prioritize Hydrax servers first
-        val sortedPlayerList = playerList.sortedByDescending { (name, url) ->
-            name.contains("hydrax", ignoreCase = true) || url.contains("hydrax", ignoreCase = true)
-        }
+            val extractorReferer = if (hostMatches(rawPlayer, "videonode.de")) rawPlayer else currentUrl
+            android.util.Log.d(lk21DebugTag, "resolvedIframe=$resolvedUrl rawPlayer=$rawPlayer")
 
-        var foundAny = false
-
-        for ((serverName, playerUrl) in sortedPlayerList) {
-            try {
-                val match = Regex("""/iframe3/([^/]+)/([^/?&]+)""").find(playerUrl)
-                if (match != null) {
-                    val host = match.groupValues[1]
-                    val id = match.groupValues[2]
-
-                    val postRes = app.post(
-                        "https://videonode.de/api.php",
-                        headers = mapOf(
-                            "User-Agent" to userAgent,
-                            "Content-Type" to "application/x-www-form-urlencoded",
-                            "Referer" to playerUrl,
-                            "Origin" to "https://videonode.de"
-                        ),
-                        data = mapOf("host" to host, "id" to id),
-                        timeout = 25
-                    ).text
-
-                    val embedUrl = try { JSONObject(postRes).optString("embedUrl") } catch (e: Exception) { null }
-                    if (!embedUrl.isNullOrBlank()) {
-                        if (host.equals("hydrax", ignoreCase = true) || embedUrl.contains("abyssplayer") || embedUrl.contains("playhydrax")) {
-                            val hydraxFound = extractHydrax(embedUrl, playerUrl, subtitleCallback, callback)
-                            if (hydraxFound) {
-                                foundAny = true
-                            }
-                        } else if (embedUrl.contains("playcdn.de")) {
-                            val slug = embedUrl.substringAfterLast("/").substringBefore("?")
-                            val verifyRes = app.get(
-                                "https://playcdn.de/verify/$slug",
-                                headers = mapOf(
-                                    "User-Agent" to userAgent,
-                                    "Referer" to embedUrl,
-                                    "X-Requested-With" to "XMLHttpRequest"
-                                )
-                            ).text
-
-                            val fileUrl = try { JSONObject(verifyRes).optString("fileUrl") } catch (e: Exception) { null }
-                            if (!fileUrl.isNullOrBlank()) {
-                                try {
-                                    val m3u8Links = com.lagradost.cloudstream3.utils.M3u8Helper.generateM3u8(
-                                        this.name,
-                                        fileUrl,
-                                        "https://playcdn.de/"
-                                    )
-                                    if (m3u8Links.isNotEmpty()) {
-                                        m3u8Links.forEach { callback(it) }
-                                    } else {
-                                        callback(
-                                            newExtractorLink(
-                                                this.name,
-                                                "${this.name} ($serverName)",
-                                                fileUrl,
-                                                type = ExtractorLinkType.M3U8
-                                            ) {
-                                                this.referer = "https://playcdn.de/"
-                                                this.headers = mapOf(
-                                                    "Referer" to "https://playcdn.de/",
-                                                    "User-Agent" to userAgent
-                                                )
-                                            }
-                                        )
-                                    }
-                                } catch (e: Exception) {
-                                    callback(
-                                        newExtractorLink(
-                                            this.name,
-                                            "${this.name} ($serverName)",
-                                            fileUrl,
-                                            type = ExtractorLinkType.M3U8
-                                        ) {
-                                            this.referer = "https://playcdn.de/"
-                                            this.headers = mapOf(
-                                                "Referer" to "https://playcdn.de/",
-                                                "User-Agent" to userAgent
-                                            )
-                                        }
-                                    )
-                                }
-                                foundAny = true
-                            }
-                        } else {
-                            var extAdded = false
-                            loadExtractor(embedUrl, playerUrl, subtitleCallback) { link ->
-                                extAdded = true
-                                callback(link)
-                            }
-                            if (extAdded) foundAny = true
-                        }
+            when {
+                hostMatches(resolvedUrl, "emturbovid.com") ||
+                    hostMatches(resolvedUrl, "turbovidhls.com") -> {
+                    routedPlayers++
+                    try {
+                        Lk21TurboExtractor().getUrl(
+                            resolvedUrl, extractorReferer, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=TurboVIP failed resolvedIframe=$resolvedUrl", e)
                     }
-                } else {
-                    var extAdded = false
-                    loadExtractor(playerUrl, data, subtitleCallback) { link ->
-                        extAdded = true
-                        callback(link)
-                    }
-                    if (extAdded) foundAny = true
                 }
-            } catch (e: Exception) {
-                android.util.Log.w("LK21", "loadLinks server failed ($serverName): ${e.message}")
+
+                resolvedUrl.contains("/iframe/turbovip/") -> {
+                    routedPlayers++
+                    val id = resolvedUrl.substringAfter("/iframe/turbovip/").substringBefore("/")
+                    try {
+                        Lk21TurboExtractor().getUrl(
+                            "https://turbovidhls.com/t/$id", currentUrl, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=TurboVIP legacy failed id=$id", e)
+                    }
+                }
+
+                hostMatches(resolvedUrl, "playcdn.de") -> {
+                    routedPlayers++
+                    try {
+                        PlayCdnP2PExtractor().getUrl(
+                            resolvedUrl, extractorReferer, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=PlayCDN failed resolvedPlayer=$resolvedUrl", e)
+                    }
+                }
+
+                resolvedUrl.contains("/iframe/p2p/") -> {
+                    routedPlayers++
+                    val id = resolvedUrl.substringAfter("/iframe/p2p/").substringBefore("/")
+                    try {
+                        HowNetworkExtractor().getUrl(
+                            "https://cloud.hownetwork.xyz/video.php?id=$id", currentUrl, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=HowNetwork legacy failed id=$id", e)
+                    }
+                }
+
+                hostMatches(resolvedUrl, "gn1r5n.org") &&
+                    runCatching {
+                        Regex("^/e/[A-Za-z0-9_-]+/?$").matches(URI(resolvedUrl).path)
+                    }.getOrDefault(false) -> {
+                    routedPlayers++
+                    try {
+                        CastExtractor().getUrl(
+                            resolvedUrl, extractorReferer, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=Cast failed resolvedIframe=$resolvedUrl", e)
+                    }
+                }
+
+                resolvedUrl.contains("/iframe/cast/") -> {
+                    routedPlayers++
+                    val id = resolvedUrl.substringAfter("/iframe/cast/").substringBefore("/")
+                    try {
+                        CastExtractor().getUrl(
+                            "https://weneverbeenfree.com/e/$id", currentUrl, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=Cast legacy failed id=$id", e)
+                    }
+                }
+
+                hostMatches(resolvedUrl, "abyssplayer.com") &&
+                    runCatching {
+                        Regex("^/[A-Za-z0-9_-]{6,20}/?$").matches(URI(resolvedUrl).path)
+                    }.getOrDefault(false) -> {
+                    routedPlayers++
+                    try {
+                        AbyssExtractor().getUrl(
+                            resolvedUrl, currentUrl, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=Abyss modern failed resolvedIframe=$resolvedUrl", e)
+                    }
+                }
+
+                resolvedUrl.contains("/iframe/hydrax/") -> {
+                    routedPlayers++
+                    val id = resolvedUrl.substringAfter("/iframe/hydrax/").substringBefore("/")
+                    try {
+                        AbyssExtractor().getUrl(
+                            "https://abyssplayer.com/?v=$id", currentUrl, subtitleCallback, tracedCallback
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.e(lk21DebugTag, "extractor=Abyss legacy failed id=$id", e)
+                    }
+                }
+
+                else -> {
+                    try {
+                        loadExtractor(resolvedUrl, extractorReferer, subtitleCallback, tracedCallback)
+                    } catch (_: Exception) {}
+                }
             }
         }
 
-        return foundAny
+        android.util.Log.d(
+            lk21DebugTag,
+            "loadLinks done page=$currentUrl routed=$routedPlayers emittedMedia=$emittedMedia"
+        )
+        return emittedMedia
     }
+
+
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        val mobileUA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36"
+
+        return Interceptor { chain ->
+            val originalRequest = chain.request()
+            val url = originalRequest.url.toString()
+
+            // Bypass Localhost — langsung lanjut tanpa modifikasi
+            if (url.contains("127.0.0.1")) {
+                return@Interceptor chain.proceed(originalRequest)
+            }
+
+            when {
+                url.contains("turbovidhls.com") || url.contains("etvp.cc") || url.contains("hownetwork.xyz") -> {
+                    val host = try { URI(url).host ?: "" } catch (e: Exception) { "" }
+                    val newRequest = originalRequest.newBuilder()
+                        .header("User-Agent", mobileUA)
+                        .header("Origin",  "https://$host")
+                        .header("Referer", "https://$host/")
+                        .build()
+                    chain.proceed(newRequest)
+                }
+                url.contains("googleusercontent.com") -> {
+                    // Header matrix Stage 2: fixed Turbo Referer/Origin membuat
+                    // segmen Google 429, sedangkan request tanpa keduanya 206.
+                    val cleanRequest = originalRequest.newBuilder()
+                        .removeHeader("Referer")
+                        .removeHeader("Origin")
+                        .build()
+                    Log.d(
+                        lk21DebugTag,
+                        "segment request host=googleusercontent refererOrigin=stripped url=$url"
+                    )
+                    val response = chain.proceed(cleanRequest)
+                    Log.d(lk21DebugTag, "segment response host=googleusercontent status=${response.code} url=$url")
+                    if (response.code == 429) {
+                        response.close()
+                        Thread.sleep(1000L)
+                        val retry = chain.proceed(cleanRequest)
+                        Log.w(lk21DebugTag, "segment retry host=googleusercontent status=${retry.code} url=$url")
+                        retry
+                    } else {
+                        response
+                    }
+                }
+                else -> chain.proceed(originalRequest)
+            }
+        }
+    }
+
 }

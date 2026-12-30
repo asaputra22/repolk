@@ -8,5 +8,12 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class LK21Plugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(LK21())
+
+        // Mendaftarkan extractor yang dipindahkan dari Source B (LayarKacaProvider)
+        registerExtractorAPI(Lk21TurboExtractor())
+        registerExtractorAPI(PlayCdnP2PExtractor())
+        registerExtractorAPI(HowNetworkExtractor())
+        registerExtractorAPI(CastExtractor())
+        registerExtractorAPI(AbyssExtractor())
     }
 }
