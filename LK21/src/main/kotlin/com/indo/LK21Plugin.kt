@@ -15,5 +15,6 @@ class LK21Plugin : Plugin() {
         registerExtractorAPI(HowNetworkExtractor())
         registerExtractorAPI(CastExtractor())
         registerExtractorAPI(AbyssExtractor())
+        registerExtractorAPI(AbyassExtractor())
     }
 }

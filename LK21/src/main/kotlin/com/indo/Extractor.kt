@@ -34,6 +34,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.json.JSONObject
 import kotlin.concurrent.thread
 
 // Penggunaan jsonMapper unik khusus ekstraktor agar tidak tabrakan dengan classpath global
@@ -574,7 +575,9 @@ open class AbyssExtractor : ExtractorApi() {
             cipher.init(Cipher.DECRYPT_MODE, secretKey, ivSpec)
 
             val decryptedBytes = cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1))
-            val mediaJson = jsonMapper.readValue(String(decryptedBytes, Charsets.UTF_8), HydraxMedia::class.java)
+            val decryptedStr = runCatching { String(decryptedBytes, Charsets.UTF_8) }
+                .getOrElse { String(decryptedBytes, Charsets.ISO_8859_1) }
+            val mediaJson = jsonMapper.readValue(decryptedStr, HydraxMedia::class.java)
 
             val mp4Sources = mediaJson.mp4?.sources
 
@@ -604,10 +607,12 @@ open class AbyssExtractor : ExtractorApi() {
                             "virtualTotal=${src.size ?: "UNKNOWN"} sourceId=$sourceId"
                     )
 
+                    val codecSuffix = src.codec?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    val linkLabel = if (label.isNotBlank() && label != "Unknown") "$name $label$codecSuffix" else "$name$codecSuffix"
                     callback(
                         newExtractorLink(
                             source = name,
-                            name = name,
+                            name = linkLabel,
                             url = localProxyUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -635,7 +640,100 @@ open class AbyssExtractor : ExtractorApi() {
         label.contains("1080") -> Qualities.P1080.value
         label.contains("720")  -> Qualities.P720.value
         label.contains("480")  -> Qualities.P480.value
+        label.contains("360")  -> Qualities.P360.value
         else -> Qualities.Unknown.value
+    }
+}
+
+
+data class AbyassSource(
+    @JsonProperty("url") val url: String? = null,
+    @JsonProperty("codec") val codec: String? = null
+)
+
+data class AbyassResult(
+    @JsonProperty("sources") val sources: List<AbyassSource>? = null
+)
+
+data class AbyassResponse(
+    @JsonProperty("status") val status: Int? = null,
+    @JsonProperty("result") val result: AbyassResult? = null
+)
+
+open class AbyassExtractor : ExtractorApi() {
+    override val name = "Abyass"
+    override val mainUrl = "https://abyssplayer.com"
+    override val requiresReferer = true
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        try {
+            val pageRef = referer ?: "$mainUrl/"
+            val slug = url.substringAfter("?v=", "").substringBefore("&").ifBlank {
+                url.split("?").first().trimEnd('/').split('/').lastOrNull().orEmpty()
+            }
+            if (slug.isBlank()) return
+
+            val embedUrl = if (url.contains("?v=")) "$mainUrl/$slug" else url
+            val html = app.get(
+                embedUrl,
+                headers = mapOf(
+                    "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
+                    "Referer" to pageRef
+                )
+            ).text
+
+            val enc = Regex("""const\s+datas\s*=\s*"([^"]*)"""").find(html)?.groupValues?.getOrNull(1)
+                ?: Regex("""datas\s*=\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+                ?: return
+
+            val payload = JSONObject().put("text", enc).toString()
+            val decRes = app.post(
+                "https://enc-dec.app/api/dec-abyss",
+                headers = mapOf(
+                    "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
+                    "Content-Type" to "application/json",
+                    "Origin" to "https://playhydrax.com",
+                    "Referer" to "https://playhydrax.com/"
+                ),
+                json = com.lagradost.nicehttp.JsonAsString(payload)
+            ).text
+
+            val parsed = runCatching { jsonMapper.readValue(decRes, AbyassResponse::class.java) }.getOrNull()
+            val sources = parsed?.result?.sources.orEmpty()
+
+            sources.forEach { src ->
+                val srcUrl = src.url?.takeIf { it.isNotBlank() } ?: return@forEach
+                val codec = src.codec?.uppercase().orEmpty()
+                val sizeBytes = Regex("""/sora/(\d+)/""").find(srcUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                val quality = when {
+                    sizeBytes != null && sizeBytes >= 2_500_000_000L -> Qualities.P2160.value
+                    sizeBytes != null && sizeBytes >= 1_800_000_000L -> Qualities.P1440.value
+                    sizeBytes != null && sizeBytes >= 1_200_000_000L -> Qualities.P1080.value
+                    sizeBytes != null && sizeBytes >= 800_000_000L -> Qualities.P720.value
+                    sizeBytes != null && sizeBytes >= 450_000_000L -> Qualities.P480.value
+                    else -> Qualities.Unknown.value
+                }
+                val label = if (codec.isNotBlank()) "Abyass [$codec]" else "Abyass"
+                callback(
+                    newExtractorLink(
+                        source = name,
+                        name = label,
+                        url = srcUrl,
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.referer = "https://playhydrax.com/"
+                        this.quality = quality
+                    }
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("AbyassExtractor", "getUrl failed: ${e.message}")
+        }
     }
 }
 

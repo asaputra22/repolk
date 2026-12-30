@@ -799,9 +799,21 @@ class LK21 : MainAPI() {
                     }.getOrDefault(false) -> {
                     routedPlayers++
                     try {
+                        var hasHighQualityAbyss = false
+                        val abyssCallback: (ExtractorLink) -> Unit = { link ->
+                            if (link.quality >= Qualities.P720.value) {
+                                hasHighQualityAbyss = true
+                            }
+                            tracedCallback(link)
+                        }
                         AbyssExtractor().getUrl(
-                            resolvedUrl, currentUrl, subtitleCallback, tracedCallback
+                            resolvedUrl, currentUrl, subtitleCallback, abyssCallback
                         )
+                        if (!hasHighQualityAbyss) {
+                            AbyassExtractor().getUrl(
+                                resolvedUrl, currentUrl, subtitleCallback, tracedCallback
+                            )
+                        }
                     } catch (e: Exception) {
                         android.util.Log.e(DEBUG_TAG, "extractor=Abyss modern failed resolvedIframe=$resolvedUrl", e)
                     }
