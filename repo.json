@@ -1,0 +1,9 @@
+{
+  "name": "LK21 Repository",
+  "description": "Layarkaca21 - situs nonton streaming film online gratis",
+  "iconUrl": "https://avatars.githubusercontent.com/u/373736616?v=4",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/asaputra22/repolk/builds/plugins.json"
+  ]
+}
