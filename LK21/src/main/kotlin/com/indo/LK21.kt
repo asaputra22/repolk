@@ -351,25 +351,25 @@ class LK21 : MainAPI() {
                 score?.let { this.score = Score.from10(it) }
             }
         } else {
-            val rawDuration = historyJson?.optString("duration")?.ifBlank { null }
-                ?: doc.selectFirst("div.detail p:matchesOwn((?i)Durasi|Duration|Runtime)")?.text()?.substringAfter(":")?.trim()
-                ?: doc.selectFirst("[itemprop=duration]")?.text()?.trim()?.ifBlank { null }
-                ?: doc.select(".info-tag span, .meta-info span").firstOrNull {
-                    it.text().contains(Regex("""\d+:\d+|\d+\s*(?:min|menit|jam|h|m)\b""", RegexOption.IGNORE_CASE))
-                }?.text()?.trim()
+            // Ambil durasi langsung dari metadata halaman film (div.info-tag / div.detail) saja,
+            // hindari [itemprop=duration] atau historyJson yang bisa berisi durasi trailer/riwayat.
+            val rawDuration = doc.selectFirst("div.detail p:matchesOwn((?i)Durasi|Duration|Runtime)")
+                ?.text()?.substringAfter(":")?.trim()?.ifBlank { null }
+                ?: doc.select("div.info-tag span").firstOrNull {
+                    it.text().matches(Regex("\\d+\\s*h(?:\\s*\\d+\\s*m)?|\\d+\\s*(?:jam|menit|min)\\b", RegexOption.IGNORE_CASE))
+                }?.text()?.trim()?.ifBlank { null }
 
-            // Normalisasi ringan HH:MM / bahasa Indonesia lalu serahkan ke addDuration() bawaan CloudStream
             val durationStr = rawDuration
-                ?.replace(Regex("""^(\d{1,2}):(\d{2})(?::\d{2})?$"""), "$1h $2m")
-                ?.replace(Regex("""\bjam\b""", RegexOption.IGNORE_CASE), "h")
-                ?.replace(Regex("""\bmenit\b""", RegexOption.IGNORE_CASE), "m")
+                ?.replace(Regex("\\bjam\\b", RegexOption.IGNORE_CASE), "h")
+                ?.replace(Regex("\\bmenit\\b", RegexOption.IGNORE_CASE), "m")
+                ?.takeIf { it.isNotBlank() }
 
             newMovieLoadResponse(title, resolvedUrl, TvType.Movie, resolvedUrl) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
                 this.tags = tags
-                addDuration(durationStr)
+                if (durationStr != null) addDuration(durationStr)
                 if (actorsList.isNotEmpty()) this.actors = actorsList
                 score?.let { this.score = Score.from10(it) }
             }
