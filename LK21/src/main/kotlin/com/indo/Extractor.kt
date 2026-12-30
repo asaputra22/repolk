@@ -692,16 +692,27 @@ open class AbyassExtractor : ExtractorApi() {
                 ?: return
 
             val payload = JSONObject().put("text", enc).toString()
-            val decRes = app.post(
-                "https://enc-dec.app/api/dec-abyss",
-                headers = mapOf(
-                    "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
-                    "Content-Type" to "application/json",
-                    "Origin" to "https://playhydrax.com",
-                    "Referer" to "https://playhydrax.com/"
-                ),
-                json = com.lagradost.nicehttp.JsonAsString(payload)
-            ).text
+            val decHeaders = mapOf(
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
+                "Content-Type" to "application/json",
+                "Origin" to "https://playhydrax.com",
+                "Referer" to "https://playhydrax.com/"
+            )
+            val decRes = try {
+                app.post(
+                    "https://enc-dec.app/api/dec-abyss",
+                    headers = decHeaders,
+                    json = com.lagradost.nicehttp.JsonAsString(payload),
+                    timeout = 45L
+                ).text
+            } catch (_: Exception) {
+                app.post(
+                    "https://enc-dec.app/api/dec-abyss",
+                    headers = decHeaders,
+                    json = com.lagradost.nicehttp.JsonAsString(payload),
+                    timeout = 45L
+                ).text
+            }
 
             val parsed = runCatching { jsonMapper.readValue(decRes, AbyassResponse::class.java) }.getOrNull()
             val sources = parsed?.result?.sources.orEmpty()
