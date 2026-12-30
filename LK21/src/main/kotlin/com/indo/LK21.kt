@@ -450,25 +450,6 @@ class LK21 : MainAPI() {
         }
     }
 
-    /** Resolve absolute, protocol-relative, and page-relative player URLs. */
-    private fun resolvePlayerUrl(baseUrl: String, rawUrl: String): String? {
-        val candidate = rawUrl.trim().replace("&amp;", "&")
-        if (candidate.isBlank() || candidate.startsWith("#") || candidate.startsWith("javascript:", true)) {
-            return null
-        }
-        return try {
-            java.net.URL(java.net.URL(baseUrl), candidate).toString()
-                .takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun isHydraxUrl(url: String): Boolean {
-        val value = url.lowercase()
-        return value.contains("hydrax") || value.contains("abyssplayer") || value.contains("playhydrax")
-    }
-
     private suspend fun extractHydrax(
         embedUrl: String,
         playerUrl: String,
@@ -484,8 +465,9 @@ class LK21 : MainAPI() {
                 )
             ).text
 
-            val enc = Regex("""(?:const|let|var)\s+datas\s*=\s*[\"']([^\"']+)[\"']""")
-                .find(areq)?.groupValues?.getOrNull(1) ?: return false
+            val enc = Regex("""(?:const|let|var)\s+datas\s*=\s*["']([^"']*)["']""").find(areq)?.groupValues?.getOrNull(1)
+                ?: Regex("""datas["']?\s*[:=]\s*["']([A-Za-z0-9+/=._-]{20,})["']""").find(areq)?.groupValues?.getOrNull(1)
+                ?: return false
 
             extractAbyssSubtitles(enc, subtitleCallback)
 
@@ -498,7 +480,8 @@ class LK21 : MainAPI() {
                     "Origin" to "https://playhydrax.com",
                     "Referer" to "https://playhydrax.com/"
                 ),
-                json = JsonAsString(jsonPayload)
+                json = JsonAsString(jsonPayload),
+                timeout = 25
             ).text
 
             var decJson = JSONObject(decRes)
@@ -515,7 +498,8 @@ class LK21 : MainAPI() {
                             "Origin" to "https://playhydrax.com",
                             "Referer" to "https://playhydrax.com/"
                         ),
-                        json = JsonAsString(sanitizedPayload)
+                        json = JsonAsString(sanitizedPayload),
+                        timeout = 25
                     ).text
                     decJson = JSONObject(decRes)
                     result = decJson.optJSONObject("result")
@@ -531,13 +515,12 @@ class LK21 : MainAPI() {
                 if (!srcObj.optBoolean("status", true)) continue
                 val srcUrl = srcObj.optString("url")
                 if (srcUrl.isBlank() || !srcUrl.startsWith("http")) continue
-                val type = srcObj.optString("type").ifBlank { "Video" }
-                val qualityText = type.lowercase()
+                val type = srcObj.optString("type")
                 val q = when {
-                    qualityText.contains("1080") -> Qualities.P1080.value
-                    qualityText.contains("720") -> Qualities.P720.value
-                    qualityText.contains("480") -> Qualities.P480.value
-                    qualityText.contains("360") -> Qualities.P360.value
+                    type.contains("1080") -> Qualities.P1080.value
+                    type.contains("720") -> Qualities.P720.value
+                    type.contains("480") -> Qualities.P480.value
+                    type.contains("360") -> Qualities.P360.value
                     else -> Qualities.Unknown.value
                 }
                 val link = newExtractorLink(
@@ -549,7 +532,9 @@ class LK21 : MainAPI() {
                     this.quality = q
                     this.referer = "https://abyssplayer.com/"
                     this.headers = mapOf(
-                        "Referer" to "https://abyssplayer.com/"
+                        "Referer" to "https://abyssplayer.com/",
+                        "Origin" to "https://abyssplayer.com",
+                        "User-Agent" to userAgent
                     )
                 }
                 parsedSources.add(Pair(link, q))
@@ -561,7 +546,8 @@ class LK21 : MainAPI() {
                 found = true
             }
             return found
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("LK21", "extractHydrax failed for $embedUrl: ${e.message}")
             return false
         }
     }
@@ -580,53 +566,33 @@ class LK21 : MainAPI() {
 
         val doc = app.get(data, headers = reqHeaders).document
 
-        // Collect every advertised player instead of falling back to only one iframe.
-        val playerElements = doc.select(
-            "#player-list a, .player-list a, .players-list a, " +
-                "[data-server][data-url], [data-server][href]"
-        )
-        val discoveredPlayers = mutableListOf<Pair<String, String>>()
-        for (a in playerElements) {
-            val rawPlayerUrl = a.attr("data-url")
-                .ifBlank { a.attr("data-src") }
-                .ifBlank { a.attr("href") }
-            val resolvedPlayerUrl = resolvePlayerUrl(data, rawPlayerUrl) ?: continue
-            val serverName = a.attr("data-server")
-                .ifBlank { a.attr("title") }
-                .ifBlank { a.text().trim() }
-                .ifBlank { "Server" }
-            discoveredPlayers.add(serverName to resolvedPlayerUrl)
+        val playerElements = doc.select("#player-list li a")
+        val playerList = if (playerElements.isNotEmpty()) {
+            playerElements.mapNotNull { a ->
+                val playerUrl = a.attr("data-url").ifBlank { a.attr("href") }
+                if (playerUrl.isNotBlank()) {
+                    val name = a.attr("data-server").ifBlank { a.text().trim() }.ifBlank { "Server" }
+                    Pair(name, playerUrl)
+                } else null
+            }
+        } else {
+            val iframeSrc = doc.selectFirst("iframe#main-player")?.attr("src")
+                ?: doc.selectFirst("iframe[src*='videonode']")?.attr("src")
+            if (!iframeSrc.isNullOrBlank()) {
+                listOf(Pair("Main", iframeSrc))
+            } else emptyList()
         }
 
-        // Some layouts expose the player list as several iframes rather than links.
-        val iframeElements = doc.select(
-            "#main-player[src], #player iframe[src], .player iframe[src], " +
-                "iframe[src*='videonode'], iframe[src*='hydrax'], iframe[src*='abyssplayer']"
-        )
-        for (iframe in iframeElements) {
-            val iframeUrl = resolvePlayerUrl(data, iframe.attr("src")) ?: continue
-            discoveredPlayers.add("Player" to iframeUrl)
+        // Prioritize Hydrax servers first
+        val sortedPlayerList = playerList.sortedByDescending { (name, url) ->
+            name.contains("hydrax", ignoreCase = true) || url.contains("hydrax", ignoreCase = true)
         }
 
-        val playerList = discoveredPlayers.distinctBy { it.second }
-        if (playerList.isEmpty()) return false
-
-        // Hydrax is attempted first, but a failure must not block other servers.
-        val sortedPlayerList = playerList.sortedByDescending { (serverName, playerUrl) ->
-            serverName.contains("hydrax", ignoreCase = true) || isHydraxUrl(playerUrl)
-        }
-
-        var emittedLinks = 0
-        val emitLink: (ExtractorLink) -> Unit = { link ->
-            callback(link)
-            emittedLinks += 1
-        }
+        var foundAny = false
 
         for ((serverName, playerUrl) in sortedPlayerList) {
             try {
-                val match = Regex("""/iframe3/([^/?#]+)/([^/?#&]+)""")
-                    .find(java.net.URL(playerUrl).path)
-
+                val match = Regex("""/iframe3/([^/]+)/([^/?&]+)""").find(playerUrl)
                 if (match != null) {
                     val host = match.groupValues[1]
                     val id = match.groupValues[2]
@@ -639,86 +605,94 @@ class LK21 : MainAPI() {
                             "Referer" to playerUrl,
                             "Origin" to "https://videonode.de"
                         ),
-                        data = mapOf("host" to host, "id" to id)
+                        data = mapOf("host" to host, "id" to id),
+                        timeout = 25
                     ).text
 
-                    val embedUrl = try {
-                        JSONObject(postRes).optString("embedUrl").takeIf { it.isNotBlank() }
-                    } catch (_: Exception) {
-                        null
-                    }
-
+                    val embedUrl = try { JSONObject(postRes).optString("embedUrl") } catch (e: Exception) { null }
                     if (!embedUrl.isNullOrBlank()) {
-                        val resolvedEmbedUrl = resolvePlayerUrl(playerUrl, embedUrl) ?: embedUrl
-                        if (host.equals("hydrax", ignoreCase = true) || isHydraxUrl(resolvedEmbedUrl)) {
-                            extractHydrax(resolvedEmbedUrl, playerUrl, subtitleCallback, emitLink)
-                        } else if (resolvedEmbedUrl.contains("playcdn.de", ignoreCase = true)) {
-                            val slug = resolvedEmbedUrl.substringAfterLast("/").substringBefore("?")
-                            if (slug.isNotBlank()) {
-                                val verifyRes = app.get(
-                                    "https://playcdn.de/verify/$slug",
-                                    headers = mapOf(
-                                        "User-Agent" to userAgent,
-                                        "Referer" to resolvedEmbedUrl,
-                                        "X-Requested-With" to "XMLHttpRequest"
-                                    )
-                                ).text
+                        if (host.equals("hydrax", ignoreCase = true) || embedUrl.contains("abyssplayer") || embedUrl.contains("playhydrax")) {
+                            val hydraxFound = extractHydrax(embedUrl, playerUrl, subtitleCallback, callback)
+                            if (hydraxFound) {
+                                foundAny = true
+                            }
+                        } else if (embedUrl.contains("playcdn.de")) {
+                            val slug = embedUrl.substringAfterLast("/").substringBefore("?")
+                            val verifyRes = app.get(
+                                "https://playcdn.de/verify/$slug",
+                                headers = mapOf(
+                                    "User-Agent" to userAgent,
+                                    "Referer" to embedUrl,
+                                    "X-Requested-With" to "XMLHttpRequest"
+                                )
+                            ).text
 
-                                val fileUrl = try {
-                                    JSONObject(verifyRes).optString("fileUrl").takeIf { it.isNotBlank() }
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                if (!fileUrl.isNullOrBlank()) {
-                                    try {
-                                        val m3u8Links = com.lagradost.cloudstream3.utils.M3u8Helper.generateM3u8(
-                                            this.name,
-                                            fileUrl,
-                                            "https://playcdn.de/"
-                                        )
-                                        if (m3u8Links.isNotEmpty()) {
-                                            m3u8Links.forEach { emitLink(it) }
-                                        } else {
-                                            emitLink(
-                                                newExtractorLink(
-                                                    this.name,
-                                                    "PlayCDN ($serverName)",
-                                                    fileUrl,
-                                                    type = ExtractorLinkType.M3U8
-                                                ) {
-                                                    this.referer = "https://playcdn.de/"
-                                                }
-                                            )
-                                        }
-                                    } catch (_: Exception) {
-                                        emitLink(
+                            val fileUrl = try { JSONObject(verifyRes).optString("fileUrl") } catch (e: Exception) { null }
+                            if (!fileUrl.isNullOrBlank()) {
+                                try {
+                                    val m3u8Links = com.lagradost.cloudstream3.utils.M3u8Helper.generateM3u8(
+                                        this.name,
+                                        fileUrl,
+                                        "https://playcdn.de/"
+                                    )
+                                    if (m3u8Links.isNotEmpty()) {
+                                        m3u8Links.forEach { callback(it) }
+                                    } else {
+                                        callback(
                                             newExtractorLink(
                                                 this.name,
-                                                "PlayCDN ($serverName)",
+                                                "${this.name} ($serverName)",
                                                 fileUrl,
                                                 type = ExtractorLinkType.M3U8
                                             ) {
                                                 this.referer = "https://playcdn.de/"
+                                                this.headers = mapOf(
+                                                    "Referer" to "https://playcdn.de/",
+                                                    "User-Agent" to userAgent
+                                                )
                                             }
                                         )
                                     }
+                                } catch (e: Exception) {
+                                    callback(
+                                        newExtractorLink(
+                                            this.name,
+                                            "${this.name} ($serverName)",
+                                            fileUrl,
+                                            type = ExtractorLinkType.M3U8
+                                        ) {
+                                            this.referer = "https://playcdn.de/"
+                                            this.headers = mapOf(
+                                                "Referer" to "https://playcdn.de/",
+                                                "User-Agent" to userAgent
+                                            )
+                                        }
+                                    )
                                 }
+                                foundAny = true
                             }
                         } else {
-                            loadExtractor(resolvedEmbedUrl, playerUrl, subtitleCallback, emitLink)
+                            var extAdded = false
+                            loadExtractor(embedUrl, playerUrl, subtitleCallback) { link ->
+                                extAdded = true
+                                callback(link)
+                            }
+                            if (extAdded) foundAny = true
                         }
                     }
-                } else if (isHydraxUrl(playerUrl)) {
-                    // Handle direct Hydrax/Abyss iframe URLs that do not use videonode /iframe3/.
-                    extractHydrax(playerUrl, data, subtitleCallback, emitLink)
                 } else {
-                    loadExtractor(playerUrl, data, subtitleCallback, emitLink)
+                    var extAdded = false
+                    loadExtractor(playerUrl, data, subtitleCallback) { link ->
+                        extAdded = true
+                        callback(link)
+                    }
+                    if (extAdded) foundAny = true
                 }
-            } catch (_: Exception) {
-                // A failed player is isolated; continue trying the remaining players.
+            } catch (e: Exception) {
+                android.util.Log.w("LK21", "loadLinks server failed ($serverName): ${e.message}")
             }
         }
 
-        return emittedLinks > 0
+        return foundAny
     }
 }
