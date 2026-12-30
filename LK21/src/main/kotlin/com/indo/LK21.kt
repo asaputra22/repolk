@@ -11,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.nicehttp.JsonAsString
 import org.json.JSONObject
+import android.util.Log
 import okhttp3.Interceptor
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -428,6 +429,7 @@ class LK21 : MainAPI() {
      *
      * Server lain belum diinvestigasi pada tahap ini, jadi untuk Turbo/Cast/
      * Hydrax jalur static iframe lama dipertahankan byte-for-byte secara konsep.
+     */
     private suspend fun resolveVideonode(url: String, pageReferer: String): String? {
         if (!hostMatches(url, "videonode.de")) return url
 
@@ -635,7 +637,8 @@ class LK21 : MainAPI() {
         @JsonProperty("embedUrl") val embedUrl: String? = null
     )
 
-    private val lk21DebugTag = "LK21_DEBUG"
+    private val DEBUG_TAG = "LK21_DEBUG"
+    private val PLAYBACK_UA = userAgent
 
     private fun extractPlayerUrlsFromDocument(doc: org.jsoup.nodes.Document): List<String> {
         val urls = mutableListOf<String>()
@@ -690,7 +693,7 @@ class LK21 : MainAPI() {
         val allSources = extractPlayerUrlsFromDocument(doc)
 
         if (allSources.isEmpty()) {
-            android.util.Log.w(lk21DebugTag, "loadLinks stop=no_decoded_sources page=$currentUrl")
+            android.util.Log.w(DEBUG_TAG, "loadLinks stop=no_decoded_sources page=$currentUrl")
             return false
         }
 
@@ -699,7 +702,7 @@ class LK21 : MainAPI() {
         val tracedCallback: (ExtractorLink) -> Unit = { link ->
             emittedMedia = true
             android.util.Log.d(
-                lk21DebugTag,
+                DEBUG_TAG,
                 "callback media source=${link.source} name=${link.name} type=${link.type} " +
                     "url=${link.url} referer=${link.referer} headers=${link.headers.keys}"
             )
@@ -709,12 +712,12 @@ class LK21 : MainAPI() {
         allSources.forEach { rawPlayer ->
             val resolvedUrl = resolveVideonode(rawPlayer, currentUrl)
             if (resolvedUrl.isNullOrBlank()) {
-                android.util.Log.w(lk21DebugTag, "routing failed rawPlayer=$rawPlayer reason=resolver_empty")
+                android.util.Log.w(DEBUG_TAG, "routing failed rawPlayer=$rawPlayer reason=resolver_empty")
                 return@forEach
             }
 
             val extractorReferer = if (hostMatches(rawPlayer, "videonode.de")) rawPlayer else currentUrl
-            android.util.Log.d(lk21DebugTag, "resolvedIframe=$resolvedUrl rawPlayer=$rawPlayer")
+            android.util.Log.d(DEBUG_TAG, "resolvedIframe=$resolvedUrl rawPlayer=$rawPlayer")
 
             when {
                 hostMatches(resolvedUrl, "emturbovid.com") ||
@@ -725,7 +728,7 @@ class LK21 : MainAPI() {
                             resolvedUrl, extractorReferer, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=TurboVIP failed resolvedIframe=$resolvedUrl", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=TurboVIP failed resolvedIframe=$resolvedUrl", e)
                     }
                 }
 
@@ -737,7 +740,7 @@ class LK21 : MainAPI() {
                             "https://turbovidhls.com/t/$id", currentUrl, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=TurboVIP legacy failed id=$id", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=TurboVIP legacy failed id=$id", e)
                     }
                 }
 
@@ -748,7 +751,7 @@ class LK21 : MainAPI() {
                             resolvedUrl, extractorReferer, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=PlayCDN failed resolvedPlayer=$resolvedUrl", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=PlayCDN failed resolvedPlayer=$resolvedUrl", e)
                     }
                 }
 
@@ -760,7 +763,7 @@ class LK21 : MainAPI() {
                             "https://cloud.hownetwork.xyz/video.php?id=$id", currentUrl, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=HowNetwork legacy failed id=$id", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=HowNetwork legacy failed id=$id", e)
                     }
                 }
 
@@ -774,7 +777,7 @@ class LK21 : MainAPI() {
                             resolvedUrl, extractorReferer, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=Cast failed resolvedIframe=$resolvedUrl", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=Cast failed resolvedIframe=$resolvedUrl", e)
                     }
                 }
 
@@ -786,7 +789,7 @@ class LK21 : MainAPI() {
                             "https://weneverbeenfree.com/e/$id", currentUrl, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=Cast legacy failed id=$id", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=Cast legacy failed id=$id", e)
                     }
                 }
 
@@ -800,7 +803,7 @@ class LK21 : MainAPI() {
                             resolvedUrl, currentUrl, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=Abyss modern failed resolvedIframe=$resolvedUrl", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=Abyss modern failed resolvedIframe=$resolvedUrl", e)
                     }
                 }
 
@@ -812,7 +815,7 @@ class LK21 : MainAPI() {
                             "https://abyssplayer.com/?v=$id", currentUrl, subtitleCallback, tracedCallback
                         )
                     } catch (e: Exception) {
-                        android.util.Log.e(lk21DebugTag, "extractor=Abyss legacy failed id=$id", e)
+                        android.util.Log.e(DEBUG_TAG, "extractor=Abyss legacy failed id=$id", e)
                     }
                 }
 
@@ -825,7 +828,7 @@ class LK21 : MainAPI() {
         }
 
         android.util.Log.d(
-            lk21DebugTag,
+            DEBUG_TAG,
             "loadLinks done page=$currentUrl routed=$routedPlayers emittedMedia=$emittedMedia"
         )
         return emittedMedia
@@ -862,16 +865,16 @@ class LK21 : MainAPI() {
                         .removeHeader("Origin")
                         .build()
                     Log.d(
-                        lk21DebugTag,
+                        DEBUG_TAG,
                         "segment request host=googleusercontent refererOrigin=stripped url=$url"
                     )
                     val response = chain.proceed(cleanRequest)
-                    Log.d(lk21DebugTag, "segment response host=googleusercontent status=${response.code} url=$url")
+                    Log.d(DEBUG_TAG, "segment response host=googleusercontent status=${response.code} url=$url")
                     if (response.code == 429) {
                         response.close()
                         Thread.sleep(1000L)
                         val retry = chain.proceed(cleanRequest)
-                        Log.w(lk21DebugTag, "segment retry host=googleusercontent status=${retry.code} url=$url")
+                        Log.w(DEBUG_TAG, "segment retry host=googleusercontent status=${retry.code} url=$url")
                         retry
                     } else {
                         response
