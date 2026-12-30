@@ -690,7 +690,9 @@ class LK21 : MainAPI() {
         )
 
         val doc = app.get(currentUrl, headers = reqHeaders).document
-        val allSources = extractPlayerUrlsFromDocument(doc)
+        val allSources = extractPlayerUrlsFromDocument(doc).sortedByDescending { u ->
+            if (u.contains("hydrax", ignoreCase = true) || u.contains("abyss", ignoreCase = true)) 1 else 0
+        }
 
         if (allSources.isEmpty()) {
             android.util.Log.w(DEBUG_TAG, "loadLinks stop=no_decoded_sources page=$currentUrl")
@@ -800,17 +802,17 @@ class LK21 : MainAPI() {
                     routedPlayers++
                     try {
                         var hasHighQualityAbyss = false
-                        val abyssCallback: (ExtractorLink) -> Unit = { link ->
+                        val abyassCallback: (ExtractorLink) -> Unit = { link ->
                             if (link.quality >= Qualities.P720.value) {
                                 hasHighQualityAbyss = true
                             }
                             tracedCallback(link)
                         }
-                        AbyssExtractor().getUrl(
-                            resolvedUrl, currentUrl, subtitleCallback, abyssCallback
+                        AbyassExtractor().getUrl(
+                            resolvedUrl, currentUrl, subtitleCallback, abyassCallback
                         )
                         if (!hasHighQualityAbyss) {
-                            AbyassExtractor().getUrl(
+                            AbyssExtractor().getUrl(
                                 resolvedUrl, currentUrl, subtitleCallback, tracedCallback
                             )
                         }
